@@ -1,0 +1,16 @@
+# Dataset (338 MB, ~42k file) — unduh dari sumber aslinya, jangan di-commit
+cholecinstanceseg/
+
+# Hasil training / Kaggle output
+runs/
+*.pt
+*.onnx
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
+
+# Lain-lain
+.claude/
+desktop.ini
+Thumbs.db
