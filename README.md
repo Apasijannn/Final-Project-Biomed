@@ -10,11 +10,10 @@ Paper rujukan: *Real-Time Surgical Instrument Segmentation Analysis Using YOLOv8
 
 | Nama | NRP |
 |---|---|
-| Sitti Aminah | — |
-| Muhammad Dayyan | — |
-| Ghazanfar Latief | — |
 | Muhammad Aditya Nugraha | 5054241004 |
 | Shabrina Sarayati | 5054241009 |
+| Muhammad Dayyan Ghazanfar Latief | 5054241036 |
+| Sitti Aminah | 5054241041 |
 
 ## Dataset
 
