@@ -7,17 +7,16 @@ Semua isi folder di bawah opsional. Tanpa itu app jalan dalam MODE SIMULASI
 (frame sintetis + prediksi tiruan) supaya tampilan bisa dicoba sebelum training selesai.
   demo/models/<Nama Model>/best.pt          bobot dari notebook 02 / 02b / 02c / 02d
   demo/models/<Nama Model>/best.engine      TensorRT FP16 opsional (640x640, batch 1)
-                                            nama folder: YOLO26n-seg, YOLOv8n-seg, YOLO11n-seg, YOLO26s-seg
+                                            nama folder: YOLO26m-seg, YOLO26n-seg, YOLOv8n-seg, YOLO11n-seg, YOLO26s-seg
   demo/models/<Nama Model>/summary.csv      (opsional) angka test set untuk tab Perbandingan Model
   demo/models/<Nama Model>/robustness.csv   (opsional) grafik mIoU vs gangguan
   demo/samples/frames/<nama>.png            frame test
   demo/samples/gt/<nama>.png                mask semantik GT (nilai 0-12, 255 = diabaikan)
-  demo/samples/clips/<klip>/*.png           urutan frame untuk tab Video (nama klip mis. video20_klip3)
+  Tab Video hanya memproses unggahan menggunakan bobot model asli.
 """
-import base64, logging, os, re, time, zlib
+import logging, os, re, time, zlib
 from pathlib import Path
 from threading import Lock
-from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -35,7 +34,8 @@ HEX = ['#636e72', '#e84393', '#8e44ad', '#c0392b', '#f39c12', '#f1c40f', '#a3cb3
 RGB = [tuple(int(h[i:i + 2], 16) for i in (1, 3, 5)) for h in HEX]
 N, INSTR, MIN_AREA = len(CLASSES), {5: 'GRASPER', 9: 'L-HOOK'}, 300
 KINDS = ['Bersih', 'Blur', 'Gelap', 'Terang', 'Noise']
-MAIN, ORDER = 'YOLO26n-seg', ['YOLO26n-seg', 'YOLOv8n-seg', 'YOLO11n-seg', 'YOLO26s-seg']
+MAIN, NANO = 'YOLO26m-seg', 'YOLO26n-seg'
+ORDER = [MAIN, NANO, 'YOLOv8n-seg', 'YOLO11n-seg', 'YOLO26s-seg']
 # Hasil test baseline YOLO26n-seg (notebook 02 lama). Hanya berlaku untuk YOLO26n-seg.
 BASELINE_ROBUST = {'Bersih': 0.653, 'Blur': 0.608, 'Gelap': 0.659, 'Terang': 0.603, 'Noise': 0.401}
 BASELINE_SUMMARY = {'mAP50': 0.647, 'mAP50-95': 0.449, 'mIoU': 0.649, 'FPS': 10.75}
@@ -71,34 +71,18 @@ def read_rgb(path):
     return None if img is None else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
+DEFAULT_IMAGE = Path('E:/Kuliah/Dataset/ATLAS-120k/Fix_data/images/val/DKufff9lglk/clip_0001/frame_000993.jpg')
+
+
 def load_samples():
-    frames = sorted((SAMPLES_DIR / 'frames').glob('*.png'))
-    if frames:
-        out = []
-        for f in frames:
-            g = SAMPLES_DIR / 'gt' / f.name
-            out.append({'id': f.stem, 'img': read_rgb(f),
-                        'gt': cv2.imread(str(g), cv2.IMREAD_UNCHANGED) if g.exists() else None})
-        return out
-    return [dict(zip(('img', 'gt'), synthetic(i)), id=f'sintetis_{i}') for i in range(3)]
-
-
-def load_clips():
-    """{label: {'frames': [path] | None, 'seed': int}}. Tanpa klip asli dibuat 3 klip sintetis (80 frame)."""
-    clips = {}
-    for d in sorted((SAMPLES_DIR / 'clips').glob('*')):
-        fs = sorted(d.glob('*.png'))
-        if d.is_dir() and fs:
-            clips[f'{d.name.replace("_", " · ")} · {len(fs)} frame'] = {'frames': fs, 'seed': None, 'fps': 25}
-    return clips or {f'sintetis · klip {i + 1} · 80 frame': {'frames': None, 'seed': i, 'fps': 25} for i in range(3)}
-
-
-def clip_frames(clip):
-    """-> (daftar frame RGB, daftar GT atau None, fps sumber)."""
-    if clip['frames']:
-        return [read_rgb(p) for p in clip['frames']], [None] * len(clip['frames']), clip['fps']
-    pairs = [synthetic(clip['seed'], shift=int(60 * np.sin(i / 9 + clip['seed']))) for i in range(80)]
-    return [p[0] for p in pairs], [p[1] for p in pairs], clip['fps']
+    out = []
+    for path in (DEFAULT_IMAGE, *sorted((SAMPLES_DIR / 'frames').glob('*.png'))):
+        img = read_rgb(path) if path.is_file() else None
+        if img is not None:
+            out.append({'id': path.stem, 'img': img})
+        elif path == DEFAULT_IMAGE:
+            logging.getLogger(__name__).warning('Foto default tidak bisa dibaca: %s', path)
+    return out or [{'id': 'contoh', 'img': synthetic(0)[0]}]
 
 
 def canonical(name):
@@ -118,7 +102,7 @@ def model_files(folder):
     return [folder / 'best.engine', folder / 'best.pt']
 
 
-SAMPLES, CLIPS, MODELS = load_samples(), load_clips(), find_models()
+SAMPLES, MODELS = load_samples(), find_models()
 SIM_MODE = SIM in MODELS
 _yolo, _pred_cache = {}, {}
 _inference_lock = Lock()  # Gradio callbacks can share the same TensorRT context and output buffers.
@@ -244,7 +228,9 @@ def predict(sample, model, kind, t, conf, cache=True):
     img = perturb(sample['img'], kind, t if kind != 'Bersih' else 0, zlib.crc32(sample['id'].encode()))
     if MODELS[model] is None:
         sev = 0.1 + {'Bersih': 0, 'Blur': 0.4, 'Gelap': 0.1, 'Terang': 0.4, 'Noise': 1.2}[kind] * t
-        gt = sample['gt'] if sample['gt'] is not None else np.zeros(img.shape[:2], np.uint8)
+        gt = sample.get('gt')
+        if gt is None:
+            gt = np.zeros(img.shape[:2], np.uint8)
         sem = simulate(gt, zlib.crc32(sample['id'].encode()) + KINDS.index(kind), sev)
         ms, n_inst = None, len(components(sem, range(1, N)))
     else:
@@ -262,20 +248,7 @@ def predict(sample, model, kind, t, conf, cache=True):
     return res
 
 
-def frame_iou(gt, pred):
-    keep = gt != 255
-    cm = np.bincount(gt[keep].astype(int) * N + pred[keep], minlength=N * N).reshape(N, N)
-    tp = np.diag(cm).astype(float)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        iou = tp / (cm.sum(0) + cm.sum(1) - tp)
-    return iou, cm.sum(1) > 0
 
-
-def frame_miou(gt, sem):
-    if gt is None:
-        return None
-    iou, present = frame_iou(gt, sem)
-    return float(np.nanmean(iou[present]))
 
 
 # ---------- gambar ----------
@@ -310,14 +283,7 @@ def tags(img, sem, classes):
     return img
 
 
-def error_view(img, gt, pred):
-    out = img.astype(np.float32) * 0.6
-    valid = gt != 255
-    for m, c, a in (((pred == gt) & valid, (46, 204, 113), 0.3),
-                    ((pred != gt) & (pred != 0) & valid, (231, 76, 60), 0.75),
-                    ((pred == 0) & (gt != 0) & valid, (52, 120, 246), 0.75)):
-        out[m] = out[m] * (1 - a) + np.array(c) * a
-    return out.astype(np.uint8)
+
 
 
 def empty_panel(shape, text):
@@ -345,7 +311,7 @@ def header_html():
         status = f'<span class="pill ok"><i></i>{len(MODELS)} model siap</span>'
     return ('<header class="hdr"><div><div class="eyebrow">Proyek Akhir</div>'
             '<h1>Segmentasi Instance Video Laparoskopi</h1>'
-            '<p>YOLO26n-seg · Kelompok 6</p></div>'
+            f'<p>{MAIN} · Kelompok 6</p></div>'
             f'<div class="hdr-meta"><span class="pill">{N} kelas</span>'
             '<span class="pill">Kolesistektomi laparoskopik</span>' + status + '</div></header>')
 
@@ -372,21 +338,13 @@ def fmt(v, spec):
     return DASH if v is None or (isinstance(v, float) and np.isnan(v)) else format(v, spec)
 
 
-def metrics_html(ms, miou, n_inst, model):
-    rows = [('FRAME → MASK', DASH if ms is None else f'{ms:.0f} ms'), ('MIOU', fmt(miou, '.2f')),
+def metrics_html(ms, n_inst, model):
+    rows = [('FRAME → MASK', DASH if ms is None else f'{ms:.0f} ms'),
             ('INSTANCE', str(n_inst)), ('BACKEND', active_backend(model))]
     return '<div class="metrics">' + ''.join(f'<span class="ml">{a}</span><span class="mv">{b}</span>' for a, b in rows) + '</div>'
 
 
-def bars_html(gt, sem):
-    head = '<div class="sec">IOU PER KELAS</div>'
-    if gt is None:
-        return head + '<p class="note">Ground truth tidak tersedia untuk gambar ini.</p>'
-    iou, present = frame_iou(gt, sem)
-    top = sorted((k for k in range(1, N) if present[k] and not np.isnan(iou[k])), key=lambda k: -iou[k])[:5]
-    return head + '<div class="bars">' + ''.join(
-        f'<div class="bar"><span class="bn">{CLASSES[k]}</span><span class="bt"><i style="width:{iou[k] * 100:.0f}%;'
-        f'background:{HEX[k]}"></i></span><span class="bv">{iou[k]:.2f}</span></div>' for k in top) + '</div>'
+
 
 
 def robust_values(model):
@@ -395,7 +353,7 @@ def robust_values(model):
         vals = {ROBUST_KEY[r.kondisi]: r.mIoU for r in df.itertuples() if r.kondisi in ROBUST_KEY}
         if len(vals) == len(KINDS):
             return vals, 'test set'
-    if model in (MAIN, SIM):
+    if model in (NANO, SIM):
         return BASELINE_ROBUST, 'baseline'
     return None, ''
 
@@ -428,12 +386,14 @@ def summary_rows():
     rows = {}
     for m in ORDER:
         df = model_csv(m, 'summary.csv')
+        if df is not None and 'split' in df:
+            df = df.loc[df['split'].eq('test')]
         if df is not None and not df.empty:
             s = df.iloc[0]
             pick = lambda pred: next((float(s[c]) for c in df.columns if pred(c)), None)
             rows[m] = {'mAP50': pick(lambda c: c == 'mask_mAP50'), 'mAP50-95': pick(lambda c: c == 'mask_mAP50-95'),
                        'mIoU': pick(lambda c: 'mIoU' in c), 'FPS': pick(lambda c: c.startswith('FPS_cpu')), 'src': 'test'}
-        elif m == MAIN:
+        elif m == NANO:
             rows[m] = dict(BASELINE_SUMMARY, src='baseline')
         else:
             rows[m] = {'mAP50': None, 'mAP50-95': None, 'mIoU': None, 'FPS': None, 'src': None}
@@ -445,7 +405,7 @@ def table_html(rows):
         f'<tr class="{"main" if m == MAIN else ""}"><td>{m}</td><td>{fmt(r["mAP50"], ".3f")}</td>'
         f'<td>{fmt(r["mAP50-95"], ".3f")}</td><td>{fmt(r["mIoU"], ".3f")}</td><td>{fmt(r["FPS"], ".1f")}</td></tr>'
         for m, r in rows.items())
-    note = ' <span class="src">YOLO26n-seg: baseline</span>' if rows[MAIN]['src'] == 'baseline' else ''
+    note = f' <span class="src">{NANO}: baseline</span>' if rows[NANO]['src'] == 'baseline' else ''
     return (f'<div class="sec">HASIL TEST SET{note}</div><table class="tbl"><thead><tr><th>Model</th><th>mAP50</th>'
             f'<th>mAP50-95</th><th>mIoU</th><th>FPS CPU</th></tr></thead><tbody>{body}</tbody></table>')
 
@@ -475,31 +435,18 @@ def scatter_html(rows):
 
 
 # ---------- callback halaman Gambar ----------
-def render_image_page(sample, model, kind, t, conf, view, classes):
+def render_image_page(sample, model, kind, t, conf, classes):
     cls_idx = sorted(CLASSES.index(c) for c in classes)
-    gt = sample['gt']
-    has_gt = gt is not None
-    view = view if has_gt else 'Overlay'
     img, sem, ms, n_inst = predict(sample, model, kind, t, conf)
-    asli = sample['img']
-    gt_img = overlay(asli, gt, cls_idx) if has_gt else empty_panel(asli.shape, 'Ground truth tidak tersedia')
-    pred_img = error_view(img, gt, sem) if view == 'Error' else overlay(img, sem, cls_idx)
-    if view == 'Error':
-        legend = ('<div class="legend"><span><i style="background:#2ecc71"></i>benar</span>'
-                  '<span><i style="background:#e74c3c"></i>false positive</span>'
-                  '<span><i style="background:#3478f6"></i>false negative</span></div>')
-    else:
-        shown = set(np.unique(sem)) | (set(np.unique(gt)) if has_gt else set())
-        legend = legend_html([k for k in sorted(shown) if 0 < k < N and k in cls_idx])
-    return (asli, gt_img, pred_img, legend, metrics_html(ms, frame_miou(gt, sem), n_inst, model), bars_html(gt, sem),
-            chart_html(model, kind), gr.update(value=view, interactive=has_gt))
+    legend = legend_html([k for k in np.unique(sem) if k and k in cls_idx])
+    return sample['img'], overlay(img, sem, cls_idx), legend, metrics_html(ms, n_inst, model), chart_html(model, kind)
 
 
 # ---------- callback halaman Perbandingan Model ----------
 def render_compare_page(sample, kind, t, conf, classes):
     cls_idx = sorted(CLASSES.index(c) for c in classes)
-    asli, gt = sample['img'], sample['gt']
-    outs = [asli, overlay(asli, gt, cls_idx) if gt is not None else empty_panel(asli.shape, 'Ground truth tidak tersedia')]
+    asli = sample['img']
+    outs = [asli]
     titles = []
     for m in ORDER:
         key = SIM if (SIM_MODE and m == MAIN) else m   # mode simulasi mengisi slot model utama
@@ -510,53 +457,16 @@ def render_compare_page(sample, kind, t, conf, classes):
         name = f'{m} (utama)' if m == MAIN else m
         if res is None or res == 'gagal':
             outs.append(empty_panel(asli.shape, 'Bobot belum tersedia' if res is None else 'Bobot gagal dimuat'))
-            titles.append(f'{name}<span class="stat">mIoU {DASH} · {DASH} ms</span>')
+            titles.append(f'{name}<span class="stat">{DASH} ms</span>')
             continue
         img, sem, ms, _ = res
         outs.append(overlay(img, sem, cls_idx))
-        titles.append(f'{name}<span class="stat">mIoU {fmt(frame_miou(gt, sem), ".2f")} · {DASH if ms is None else f"{ms:.0f}"} ms frame → mask · {active_backend(key)}</span>')
+        titles.append(f'{name}<span class="stat">{DASH if ms is None else f"{ms:.0f}"} ms frame → mask · {active_backend(key)}</span>')
     return [title(x, 'left') for x in titles] + outs
 
 
 # ---------- callback halaman Video ----------
-def write_mp4(frames, path, fps):
-    h, w = frames[0].shape[:2]
-    h2, w2 = h - h % 2, w - w % 2
-    try:
-        import imageio_ffmpeg
-        wr = imageio_ffmpeg.write_frames(path, (w2, h2), fps=fps, codec='libx264', pix_fmt_out='yuv420p',
-                                         quality=7, macro_block_size=2, output_params=['-g', '1'])  # semua keyframe: seek tepat
-        wr.send(None)
-        for f in frames:
-            wr.send(np.ascontiguousarray(f[:h2, :w2]))
-        wr.close()
-    except ImportError:
-        vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w2, h2))
-        for f in frames:
-            vw.write(cv2.cvtColor(f[:h2, :w2], cv2.COLOR_RGB2BGR))
-        vw.release()
-
-
-def file_url(p): return '/gradio_api/file=' + quote(str(p))
-
-
-def video_html(a=None, b=None, fps=25, n=0):
-    if a is None:
-        empty = '<div class="vbox empty">Pilih klip lalu tekan Proses video</div>'
-        players = f'<div>{title("ASLI")}{empty}</div><div>{title("PREDIKSI")}{empty}</div>'
-    else:
-        players = (f'<div>{title("ASLI")}<div class="vbox"><video id="vA" src="{file_url(a)}" data-fps="{fps}" '
-                   f'data-n="{n}" muted playsinline preload="auto"></video></div></div>'
-                   f'<div>{title("PREDIKSI")}<div class="vbox"><video id="vB" src="{file_url(b)}" muted playsinline '
-                   f'preload="auto"></video></div></div>')
-    dis = '' if a else ' disabled'
-    return (f'<div class="vgrid">{players}</div><div class="transport">'
-            f'<button id="vplay" class="vbtn" type="button" aria-label="Putar atau jeda"{dis}>Putar</button>'
-            f'<input id="vseek" type="range" min="0" max="{max(n - 1, 0)}" value="0" step="1" aria-label="Posisi frame"{dis}>'
-            f'<span id="vtime" class="mono">00:00 / 00:00</span></div>')
-
-
-def line_chart(vals, ymax, label, ref=None, marker=False):
+def line_chart(vals, ymax, label, ref=None):
     w, h, l, r, tp, bt = 420, 170, 34, 12, 12, 26
     n = len(vals)
     X = lambda i: l + (i / max(n - 1, 1)) * (w - l - r)
@@ -565,15 +475,13 @@ def line_chart(vals, ymax, label, ref=None, marker=False):
     grid = ''.join(f'<line x1="{l}" x2="{w - r}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" class="g"/>'
                    f'<text x="{l - 6}" y="{Y(v) + 4:.1f}" class="ax" text-anchor="end">{v:.0f}</text>'
                    for v in np.arange(0, ymax + 1e-6, step))
-    ticks = sorted({1, n} | set(range(20, n, 20)))
+    ticks = sorted({1, n} | set(range(max(20, n // 5), n, max(20, n // 5))))
     grid += ''.join(f'<text x="{X(i - 1):.1f}" y="{h - 8}" class="ax" text-anchor="middle">{i}</text>' for i in ticks)
     pts = ' '.join(f'{X(i):.1f},{Y(v):.1f}' for i, v in enumerate(vals))
     extra = ''
     if ref is not None:
         extra += (f'<line x1="{l}" x2="{w - r}" y1="{Y(ref):.1f}" y2="{Y(ref):.1f}" class="ref"/>'
                   f'<text x="{w - r}" y="{Y(ref) + 16:.1f}" class="lbl2" text-anchor="end">real-time 40 ms (25 FPS)</text>')
-    if marker:
-        extra += f'<line class="vmark" data-x0="{X(0):.1f}" data-x1="{X(n - 1):.1f}" x1="{X(0):.1f}" x2="{X(0):.1f}" y1="{tp}" y2="{h - bt}"/>'
     return (f'<svg viewBox="0 0 {w} {h}" class="chart" role="img" aria-label="{label}">{grid}'
             f'<polyline points="{pts}" class="ln"/>{extra}</svg>')
 
@@ -589,7 +497,7 @@ def video_analysis(counts, times, fps_src, model, job_s):
             f'<span class="ml">BACKEND</span><span class="mv">{active_backend(model)}</span>'
             f'<span></span><span class="note">Proses video termasuk baca, overlay, dan encoding · pemutaran {fps_src:g} fps</span></div>')
     inst = ('<div class="sec">INSTANCE PER FRAME</div>' +
-            line_chart(counts, max(10, int(np.ceil(max(counts) / 5) * 5)), 'Jumlah instance per frame', marker=True))
+            line_chart(counts, max(10, int(np.ceil(max(counts) / 5) * 5)), 'Jumlah instance per frame'))
     if times:
         tm = '<div class="sec">WAKTU PER FRAME <span class="src">ms</span></div>' + line_chart(
             times, max(60, int(np.ceil(max(times) / 20) * 20)), 'Waktu frame ke mask', ref=40)
@@ -598,40 +506,53 @@ def video_analysis(counts, times, fps_src, model, job_s):
     return summ, inst, tm
 
 
-def process_video(clip_label, upload, model, conf, classes, progress=gr.Progress()):
+def process_video(upload, model, conf, classes, progress=gr.Progress()):
+    import subprocess
+    from uuid import uuid4
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    if not upload:
+        raise gr.Error('Unggah video terlebih dahulu.')
+    if not MODELS.get(model):
+        raise gr.Error('Bobot model belum tersedia. Prediksi video tidak dijalankan.')
+
     started = time.perf_counter()
     cls_idx = sorted(CLASSES.index(c) for c in classes)
-    if upload:
-        cap = cv2.VideoCapture(upload)
-        fps_src = cap.get(cv2.CAP_PROP_FPS) or 25
-        frames = []
-        while len(frames) < 150:
-            ok, f = cap.read()
-            if not ok:
-                break
-            frames.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+    counts, times, seen = [], [], set()
+    output = TMP / f'pred_{uuid4().hex}.mp4'
+    cap = cv2.VideoCapture(str(upload))
+    try:
+        ok, frame = cap.read()
+        if not ok:
+            raise gr.Error('Video tidak bisa dibaca.')
+        h, w = frame.shape[:2]
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if np.isfinite(fps) and fps > 0 else 25
+        total = cap.get(cv2.CAP_PROP_FRAME_COUNT)  # Perkiraan progres, bukan batas pembacaan.
+        cmd = [get_ffmpeg_exe(), '-hide_banner', '-loglevel', 'error', '-f', 'rawvideo',
+               '-pix_fmt', 'rgb24', '-s', f'{w}x{h}', '-r', str(fps), '-i', 'pipe:0',
+               '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+               '-movflags', '+faststart', str(output)]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
+            while ok:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                sample = {'id': f'video_{len(counts)}', 'img': rgb, 'gt': None}
+                _, sem, ms, n_inst = predict(sample, model, 'Bersih', 0, conf, cache=False)
+                encoder.stdin.write(np.ascontiguousarray(overlay(rgb, sem, cls_idx)))
+                counts.append(n_inst)
+                times.append(ms)
+                seen.update(np.unique(sem))
+                progress(min(len(counts) / total, 1) if total > 0 else None, desc=f'Frame {len(counts)}')
+                ok, frame = cap.read()
+        if encoder.returncode:
+            raise gr.Error('Gagal menyimpan video prediksi.')
+        metrics = video_analysis(counts, times, fps, model, time.perf_counter() - started)
+        return str(output), legend_html(sorted(seen.intersection(cls_idx) - {0})), *metrics
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
+    finally:
         cap.release()
-        gts = [None] * len(frames)
-        if not frames:
-            gr.Warning('Video tidak bisa dibaca.')
-            return video_html(), '', '', '', ''
-    else:
-        frames, gts, fps_src = clip_frames(CLIPS[clip_label])
-    out, counts, times, seen = [], [], [], set()
-    tag = f'{zlib.crc32(str(upload or clip_label).encode())}_{int(time.time() * 1000)}'
-    for i, (f, g) in enumerate(progress.tqdm(list(zip(frames, gts)), desc='Frame')):
-        _, sem, ms, n_inst = predict({'id': f'vid_{tag}_{i}', 'img': f, 'gt': g}, model, 'Bersih', 0, conf, cache=False)
-        out.append(overlay(f, sem, cls_idx))
-        counts.append(n_inst)
-        seen |= set(np.unique(sem).tolist())
-        if ms is not None:
-            times.append(ms)
-    a, b = TMP / f'asli_{tag}.mp4', TMP / f'pred_{tag}.mp4'
-    write_mp4(frames, str(a), fps_src)
-    write_mp4(out, str(b), fps_src)
-    summ, inst, tm = video_analysis(counts, times, fps_src, model, time.perf_counter() - started)
-    legend = legend_html([k for k in sorted(seen) if 0 < k < N and k in cls_idx])
-    return video_html(a, b, fps_src, len(frames)), legend, summ, inst, tm
 
 
 # ---------- tampilan ----------
@@ -643,14 +564,6 @@ ICON = {
 icon_url = lambda k, c: ("url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
                          f"fill='none' stroke='{c}' stroke-width='1.6' stroke-linejoin='round'>" + ICON[k] + "</svg>\")")
 
-
-def thumb_b64(img):
-    t = cv2.resize(img, (96, 54), interpolation=cv2.INTER_AREA)
-    return base64.b64encode(cv2.imencode('.jpg', cv2.cvtColor(t, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])[1]).decode()
-
-
-CLIP_THUMBS = [thumb_b64(clip_frames(c)[0][0]) if c['frames'] is None else thumb_b64(read_rgb(c['frames'][0]))
-               for c in CLIPS.values()]
 
 CSS = """
 :root, .gradio-container { --teal:#2aa6a6; --teal-d:#1a7a7a; --teal-dd:#145f5f; --orange:#f5a623; --orange-d:#e0901a;
@@ -687,9 +600,8 @@ footer { display:none !important; }
 #rail label.selected:nth-child(2)::before { background-image:""" + icon_url('vid', '%231a7a7a') + """; }
 #rail label.selected:nth-child(3)::before { background-image:""" + icon_url('cmp', '%231a7a7a') + """; }
 /* radio tersembunyi tapi tetap bisa difokus keyboard */
-#rail input, .seg input, #view input, #cliplist input { position:absolute !important; opacity:0; width:1px; height:1px; pointer-events:none; }
-#rail label:has(input:focus-visible), .seg label:has(input:focus-visible), #view label:has(input:focus-visible),
-#cliplist label:has(input:focus-visible) { outline:2px solid var(--orange) !important; outline-offset:2px; }
+#rail input, .seg input, #view input { position:absolute !important; opacity:0; width:1px; height:1px; pointer-events:none; }
+#rail label:has(input:focus-visible), .seg label:has(input:focus-visible), #view label:has(input:focus-visible) { outline:2px solid var(--orange) !important; outline-offset:2px; }
 button:focus-visible, input:focus-visible { outline:2px solid var(--orange) !important; outline-offset:2px; }
 
 /* ---------- header ---------- */
@@ -834,27 +746,6 @@ button.exec:disabled { background:#f7c97a !important; cursor:progress; box-shado
 .tbl td { text-align:right; padding:9px 10px; border-bottom:1px solid var(--line-2); }
 .tbl th:first-child, .tbl td:first-child { text-align:left; font-family:inherit; white-space:nowrap; }
 .tbl tr.main td { background:var(--mint); } .tbl tr.main td:first-child { font-weight:600; box-shadow:inset 3px 0 var(--orange); }
-/* ---------- video ---------- */
-#cliplist .wrap { flex-direction:column; gap:8px; }
-#cliplist label { display:flex !important; align-items:center; gap:12px; padding:6px 8px 6px 116px !important; min-height:66px;
-  border:1px solid var(--line-2) !important; border-left:3px solid transparent !important; border-radius:8px !important; background:#fff !important;
-  box-shadow:none !important; font-family:var(--mono); font-size:12.5px; position:relative; width:100%; cursor:pointer; }
-#cliplist label:hover { background:#f7fbfb !important; }
-#cliplist label::before { content:''; position:absolute; left:10px; top:6px; width:96px; height:54px; border-radius:4px; background-size:cover; }
-#cliplist label.selected { background:var(--mint) !important; border-left-color:var(--teal) !important; color:var(--ink) !important; }
-.vgrid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:16px; }
-.vgrid > div { display:flex; flex-direction:column; gap:10px; }
-.vbox { aspect-ratio:16/9; border-radius:8px; overflow:hidden; background:#f4f9f9; }
-.vbox video { width:100%; height:100%; object-fit:cover; display:block; }
-.vbox.empty { display:flex; flex-direction:column; gap:10px; align-items:center; justify-content:center; color:var(--muted); font-size:14px;
-  background:#f4f9f9; border:2px dashed #c7dee0; text-align:center; padding:16px; }
-.vbox.empty::before { content:''; width:40px; height:40px; opacity:.7; background:center/contain no-repeat """ + icon_url('vid', '%236b7c8f') + """; }
-.transport { display:flex; align-items:center; gap:16px; margin-top:12px; padding:8px 12px; background:#f4f9f9; border-radius:8px; }
-.vbtn { border:none; color:#fff; background:var(--teal); border-radius:6px; padding:6px 18px; font-size:14px; font-weight:600;
-  cursor:pointer; min-width:80px; }
-.vbtn:disabled { background:#a9cfd0; cursor:not-allowed; }
-#vseek { flex:1; accent-color:var(--teal); min-width:0; }
-#vtime { font-size:14px; white-space:nowrap; color:var(--muted); }
 /* ---------- loading ---------- */
 .surface [data-testid=status-tracker]:not(.hide) { background:rgba(244,249,249,.72) !important; border-radius:8px; }
 .surface [data-testid=status-tracker] .progress-text, .surface [data-testid=status-tracker] .meta-text { color:var(--teal-d) !important;
@@ -890,62 +781,14 @@ button.exec:disabled { background:#f7c97a !important; cursor:progress; box-shado
   .analysis > div { flex:1 1 100% !important; }
   .analysis.duo > div { flex:1 1 100% !important; }
   .metrics { grid-template-columns:repeat(3, auto); column-gap:24px; }
-  .vgrid { grid-template-columns:1fr; }
   .hdr-meta .pill:not(.warn):not(.ok) { display:none; }
 }
 """
-CSS += ''.join(f'#cliplist label:nth-child({i + 1})::before {{ background-image:url(data:image/jpeg;base64,{b}); }}\n'
-               for i, b in enumerate(CLIP_THUMBS))
 CSS += ''.join(f'.kelas-cb label:nth-child({i + 1}) span::before {{ content:""; display:inline-block; width:12px; height:12px; '
                f'border-radius:2px; margin-right:8px; background:{HEX[i]}; vertical-align:-1px; }}\n' for i in range(N))
 
-# Sinkronisasi dua video: vA jadi sumber waktu, vB dan penanda grafik mengikutinya.
-SYNC_JS = """
-<script>
-(function () {
-  const $ = id => document.getElementById(id);
-  const pad = x => String(Math.floor(x)).padStart(2, '0');
-  const clock = t => pad((t || 0) / 60) + ':' + pad((t || 0) % 60);
-  const meta = a => ({ fps: +a.dataset.fps || 25, n: +a.dataset.n || 1 });
-  function seekFrame(i) {
-    const a = $('vA'), b = $('vB'); if (!a || !b) return;
-    const { fps, n } = meta(a); i = Math.max(0, Math.min(n - 1, i));
-    const t = (i + 0.5) / fps; a.currentTime = t; b.currentTime = t;
-  }
-  document.addEventListener('click', e => {
-    if (!e.target.closest('#vplay')) return;
-    const a = $('vA'), b = $('vB'); if (!a || !b) return;
-    if (a.paused) {
-      const { fps, n } = meta(a);
-      if (a.ended || a.currentTime >= n / fps - 1 / fps) seekFrame(0);
-      Promise.all([a.play(), b.play()]).catch(() => {});
-    } else { a.pause(); b.pause(); b.currentTime = a.currentTime; }
-  });
-  document.addEventListener('input', e => { if (e.target.id === 'vseek') { const a = $('vA'), b = $('vB');
-    if (a && b) { a.pause(); b.pause(); } seekFrame(+e.target.value); } });
-  function tick() {
-    const a = $('vA'), b = $('vB');
-    if (a && b && a.readyState > 0) {
-      const { fps, n } = meta(a);
-      if (b.paused !== a.paused) a.paused ? b.pause() : b.play().catch(() => {});
-      if (Math.abs(b.currentTime - a.currentTime) > (a.paused ? 0.001 : 0.08)) b.currentTime = a.currentTime;
-      const i = Math.max(0, Math.min(n - 1, Math.floor(a.currentTime * fps + 1e-3)));
-      const s = $('vseek'); if (s && document.activeElement !== s) s.value = i;
-      const tm = $('vtime'); if (tm) tm.textContent = clock(a.currentTime) + ' / ' + clock(n / fps);
-      const p = $('vplay'); if (p) p.textContent = a.paused ? 'Putar' : 'Jeda';
-      document.querySelectorAll('.vmark').forEach(m => {
-        const x = +m.dataset.x0 + (n > 1 ? i / (n - 1) : 0) * (+m.dataset.x1 - +m.dataset.x0);
-        m.setAttribute('x1', x); m.setAttribute('x2', x); });
-      window.__vsync = { frameA: i, frameB: Math.floor(b.currentTime * fps + 1e-3), tA: a.currentTime, tB: b.currentTime };
-    }
-    requestAnimationFrame(tick);
-  }
-  requestAnimationFrame(tick);
-})();
-</script>
-"""
 HEAD = ('<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?'
-        'family=IBM+Plex+Mono:wght@400;500&family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">' + SYNC_JS)
+        'family=IBM+Plex+Mono:wght@400;500&family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">')
 LIGHT = ("() => { for (const el of [document.documentElement, document.body, document.querySelector('.gradio-container')])"
          " el && el.classList.remove('dark'); }")
 
@@ -975,7 +818,7 @@ def input_picker(state):
         if img is None:
             gr.Warning('File bukan gambar yang bisa dibaca.')
             return cur
-        return {'id': f'upload_{zlib.crc32(img.tobytes())}', 'img': img, 'gt': None}
+        return {'id': f'upload_{zlib.crc32(img.tobytes())}', 'img': img}
 
     def pick(evt: gr.SelectData):
         return SAMPLES[evt.index]
@@ -1028,10 +871,10 @@ with gr.Blocks(title='Demo Segmentasi Laparoskopi') as demo:
                     gr.HTML(sim_note(), elem_classes='exec-gap')
                     run = gr.Button('Jalankan prediksi', elem_classes='exec')
                 with gr.Column(elem_classes=['surface', 'mainarea'], scale=1):
-                    view = gr.Radio(['Overlay', 'Error'], value='Overlay', label='Mode tampilan', show_label=False, elem_id='view')
+
                     with gr.Row(elem_classes='panels'):
                         slots_img = []
-                        for name in ('ASLI', 'GROUND TRUTH', 'PREDIKSI'):
+                        for name in ('ASLI', 'PREDIKSI'):
                             with gr.Column():
                                 gr.HTML(title(name))
                                 slots_img.append(gr.Image(show_label=False, interactive=False, buttons=[],
@@ -1039,23 +882,21 @@ with gr.Blocks(title='Demo Segmentasi Laparoskopi') as demo:
                     legend = gr.HTML()
                     with gr.Row(elem_classes='analysis', equal_height=False):
                         metrics = gr.HTML()
-                        bars = gr.HTML()
+
                         chart = gr.HTML()
 
             # ---- Video ----
             with gr.Row(elem_classes='pagerow', equal_height=False, visible=False) as page_vid:
                 with gr.Column(elem_classes=['surface', 'side'], scale=0):
-                    gr.HTML('<div class="lbl">KLIP TEST</div>')
-                    clip = gr.Radio(list(CLIPS), value=list(CLIPS)[0], label='Klip test', show_label=False, elem_id='cliplist')
-                    vid_up = gr.UploadButton('Upload video', file_types=['video'], elem_classes='outline-btn')
-                    vid_up_state = gr.State(None)
+                    vid_up = gr.Video(label='Upload video', sources=['upload'], interactive=True)
                     vid_model = model_picker()
                     vid_conf = conf_picker()
                     vid_classes = class_picker()
-                    gr.HTML(sim_note(), elem_classes='exec-gap')
-                    vid_btn = gr.Button('Proses video', elem_classes='exec')
+                    if not any(MODELS.values()):
+                        gr.Markdown('Bobot model belum tersedia; prediksi video tidak dapat dijalankan.')
+                    vid_btn = gr.Button('Proses video', elem_classes='exec', interactive=any(MODELS.values()))
                 with gr.Column(elem_classes=['surface', 'mainarea'], scale=1):
-                    players = gr.HTML(video_html())
+                    vid_out = gr.Video(label='Prediksi', format='mp4', interactive=False, buttons=['download'])
                     vid_legend = gr.HTML()
                     with gr.Row(elem_classes='analysis', equal_height=False):
                         vid_sum = gr.HTML()
@@ -1073,13 +914,12 @@ with gr.Blocks(title='Demo Segmentasi Laparoskopi') as demo:
                     cmp_btn = gr.Button('Bandingkan', elem_classes='exec')
                 with gr.Column(elem_classes=['surface', 'mainarea'], scale=1):
                     cmp_titles, cmp_imgs = [], []
-                    names = ['ASLI', 'GROUND TRUTH'] + [f'{m} (utama)' if m == MAIN else m for m in ORDER]
-                    for row in range(2):
+                    names = ['ASLI'] + [f'{m} (utama)' if m == MAIN else m for m in ORDER]
+                    for row in range(0, len(names), 3):
                         with gr.Row(elem_classes='panels'):
-                            for col in range(3):
-                                i = row * 3 + col
-                                with gr.Column(elem_classes='mainmodel' if i == 2 else None):
-                                    if i < 2:
+                            for i in range(row, min(row + 3, len(names))):
+                                with gr.Column(elem_classes='mainmodel' if i == 1 else None):
+                                    if i == 0:
                                         gr.HTML(title(names[i] + '<span class="stat">&nbsp;</span>', 'left'))
                                     else:
                                         cmp_titles.append(gr.HTML(title(names[i] + '<span class="stat">&nbsp;</span>', 'left')))
@@ -1093,9 +933,9 @@ with gr.Blocks(title='Demo Segmentasi Laparoskopi') as demo:
     pages = [page_img, page_vid, page_cmp]
     rail.change(lambda r: [gr.update(visible=r == n) for n in ('Gambar', 'Video', 'Perbandingan Model')], rail, pages)
 
-    img_inputs = [img_state, model, kind, strength, conf, view, classes]
-    img_outputs = slots_img + [legend, metrics, bars, chart, view]
-    for ev in (img_state.change, model.change, kind.change, strength.release, conf.release, view.change, classes.change):
+    img_inputs = [img_state, model, kind, strength, conf, classes]
+    img_outputs = slots_img + [legend, metrics, chart]
+    for ev in (img_state.change, model.change, kind.change, strength.release, conf.release, classes.change):
         ev(render_image_page, img_inputs, img_outputs)
     busy(run, render_image_page, img_inputs, img_outputs)
 
@@ -1105,10 +945,10 @@ with gr.Blocks(title='Demo Segmentasi Laparoskopi') as demo:
         ev(render_compare_page, cmp_inputs, cmp_outputs)
     busy(cmp_btn, render_compare_page, cmp_inputs, cmp_outputs)
 
-    vid_up.upload(lambda f: f, vid_up, vid_up_state)
-    clip.change(lambda c: None, clip, vid_up_state)   # memilih klip menggantikan unggahan
-    busy(vid_btn, process_video, [clip, vid_up_state, vid_model, vid_conf, vid_classes],
-         [players, vid_legend, vid_sum, vid_inst, vid_time], show_on=[players])
+    vid_outputs = [vid_out, vid_legend, vid_sum, vid_inst, vid_time]
+    vid_up.change(lambda: (None, '', '', '', ''), None, vid_outputs, queue=False)
+    vid_btn.click(process_video, [vid_up, vid_model, vid_conf, vid_classes], vid_outputs,
+                  api_name='process_video', show_progress_on=[vid_out])
 
     demo.load(render_image_page, img_inputs, img_outputs)
     demo.load(render_compare_page, cmp_inputs, cmp_outputs)
