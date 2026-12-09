@@ -6,6 +6,7 @@ Spesifikasi tampilan: design/design.md
 Semua isi folder di bawah opsional. Tanpa itu app jalan dalam MODE SIMULASI
 (frame sintetis + prediksi tiruan) supaya tampilan bisa dicoba sebelum training selesai.
   demo/models/<Nama Model>/best.pt          bobot dari notebook 02 / 02b / 02c / 02d
+  demo/models/<Nama Model>/best.engine      TensorRT FP16 opsional (640x640, batch 1)
                                             nama folder: YOLO26n-seg, YOLOv8n-seg, YOLO11n-seg, YOLO26s-seg
   demo/models/<Nama Model>/summary.csv      (opsional) angka test set untuk tab Perbandingan Model
   demo/models/<Nama Model>/robustness.csv   (opsional) grafik mIoU vs gangguan
@@ -13,8 +14,9 @@ Semua isi folder di bawah opsional. Tanpa itu app jalan dalam MODE SIMULASI
   demo/samples/gt/<nama>.png                mask semantik GT (nilai 0-12, 255 = diabaikan)
   demo/samples/clips/<klip>/*.png           urutan frame untuk tab Video (nama klip mis. video20_klip3)
 """
-import base64, re, time, zlib
+import base64, logging, os, re, time, zlib
 from pathlib import Path
+from threading import Lock
 from urllib.parse import quote
 
 import cv2
@@ -105,19 +107,33 @@ def canonical(name):
 
 
 def find_models():
-    found = {canonical(d.name): d for d in sorted(MODELS_DIR.glob('*')) if (d / 'best.pt').exists()}
+    found = {canonical(d.name): d for d in sorted(MODELS_DIR.glob('*'))
+             if any(p.is_file() for p in model_files(d))}
     return dict(sorted(found.items(), key=lambda kv: ORDER.index(kv[0]) if kv[0] in ORDER else 99)) or {SIM: None}
+
+
+def model_files(folder):
+    if os.getenv('LAPARO_BACKEND') == 'pytorch':
+        return [folder / 'best.pt']
+    return [folder / 'best.engine', folder / 'best.pt']
 
 
 SAMPLES, CLIPS, MODELS = load_samples(), load_clips(), find_models()
 SIM_MODE = SIM in MODELS
 _yolo, _pred_cache = {}, {}
+_inference_lock = Lock()  # Gradio callbacks can share the same TensorRT context and output buffers.
 
 
 def model_label(m):
     if m == SIM:
         return 'Simulasi (belum ada bobot)'
-    return f'{m} (utama)' if m == MAIN else m
+    preferred = model_files(MODELS[m])[0]
+    suffix = ' · TensorRT FP16' if preferred.suffix == '.engine' and preferred.is_file() else ''
+    return (f'{m} (utama)' if m == MAIN else m) + suffix
+
+
+def active_backend(m):
+    return _yolo[m][2] if m in _yolo else 'Simulasi' if m == SIM else DASH
 
 
 def model_csv(name, file):
@@ -140,18 +156,57 @@ def perturb(img, kind, t, seed=0):
 
 def result_to_semantic(r, shape):
     """Sama dengan evaluator notebook 02 FIX: mask raster, confidence tinggi menimpa yang rendah, kosong = kelas 0."""
-    sem = np.zeros(shape, np.uint8)
     if r.masks is None or len(r.boxes) == 0:
-        return sem, 0
+        return np.zeros(shape, np.uint8), 0
+    masks = r.masks.data
+    if masks.is_cuda and masks.shape[-2:] == tuple(shape):
+        import torch
+
+        # Rank in confidence order so the maximum selects the same class as CPU overwrites.
+        ids = r.boxes.cls.to(torch.int32)
+        order = torch.argsort(r.boxes.conf, stable=True)
+        rank = torch.argsort(order).to(torch.int32) + 1
+        packed = (rank * 16 + ids).view(-1, 1, 1)
+        sem = (((masks > 0.5) * packed).amax(dim=0) & 15).to(torch.uint8)
+        return sem.cpu().numpy(), len(r.boxes)
+    sem = np.zeros(shape, np.uint8)
     cls = r.boxes.cls.cpu().numpy().astype(int)
     data = r.masks.data.cpu().numpy() > 0.5
-    keep = [i for i in np.argsort(r.boxes.conf.cpu().numpy()) if cls[i] < N]
+    keep = [i for i in np.argsort(r.boxes.conf.cpu().numpy(), kind='stable') if 0 <= cls[i] < N]
     for i in keep:
         m = data[i]
         if m.shape != tuple(shape):
             m = cv2.resize(m.astype(np.uint8), (shape[1], shape[0]), interpolation=cv2.INTER_NEAREST).astype(bool)
         sem[m] = cls[i]
     return sem, len(keep)
+
+
+def load_predictor(model):
+    from ultralytics import YOLO
+
+    options = dict(imgsz=640, rect=False, batch=1, verbose=False, retina_masks=True)
+    failure = None
+    for path in model_files(MODELS[model]):
+        if not path.is_file():
+            continue
+        engine = path.suffix == '.engine'
+        kwargs = {**options, **({'device': 0} if engine else {})}
+        try:
+            if engine:
+                import torch
+                import tensorrt  # Fail here, without an implicit package installation by Ultralytics.
+                if not torch.cuda.is_available():
+                    raise RuntimeError('CUDA tidak tersedia')
+            yolo = YOLO(str(path), task='segment')
+            if len(yolo.names) != N:
+                raise ValueError(f'Model harus memiliki {N} kelas')
+            yolo.predict(np.zeros((480, 854, 3), np.uint8), conf=.25, **kwargs)
+            return yolo, kwargs, 'TensorRT FP16' if engine else 'PyTorch'
+        except Exception as exc:
+            failure = exc
+            logging.getLogger(__name__).warning('Gagal memuat %s: %s', path, exc)
+    raise gr.Error(f'Bobot {model} gagal dimuat. Periksa folder model dan log terminal.',
+                   title='Model gagal dimuat') from failure
 
 
 def simulate(gt, seed, severity):
@@ -184,7 +239,7 @@ def predict(sample, model, kind, t, conf, cache=True):
     if model not in MODELS:
         return None
     key = (sample['id'], model, kind, round(t, 2), round(conf, 2))
-    if key in _pred_cache:
+    if cache and key in _pred_cache:
         return _pred_cache[key]
     img = perturb(sample['img'], kind, t if kind != 'Bersih' else 0, zlib.crc32(sample['id'].encode()))
     if MODELS[model] is None:
@@ -193,20 +248,14 @@ def predict(sample, model, kind, t, conf, cache=True):
         sem = simulate(gt, zlib.crc32(sample['id'].encode()) + KINDS.index(kind), sev)
         ms, n_inst = None, len(components(sem, range(1, N)))
     else:
-        if model not in _yolo:
-            try:
-                from ultralytics import YOLO
-                yolo = YOLO(str(MODELS[model] / 'best.pt'))
-                yolo.predict(np.zeros((480, 854, 3), np.uint8), imgsz=640, verbose=False)  # warm-up
-            except Exception as e:  # jangan simpan model setengah jadi di cache
-                raise gr.Error(f'Bobot {model} gagal dimuat ({type(e).__name__}). '
-                               f'Periksa file {MODELS[model] / "best.pt"}.', title='Model gagal dimuat')
-            _yolo[model] = yolo
-        t0 = time.perf_counter()
-        r = _yolo[model].predict(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), conf=conf, imgsz=640,
-                                 verbose=False, retina_masks=True)[0]
-        ms = (time.perf_counter() - t0) * 1000
-        sem, n_inst = result_to_semantic(r, img.shape[:2])
+        with _inference_lock:
+            if model not in _yolo:
+                _yolo[model] = load_predictor(model)
+            yolo, kwargs, _ = _yolo[model]
+            t0 = time.perf_counter()
+            r = yolo.predict(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), conf=conf, **kwargs)[0]
+            sem, n_inst = result_to_semantic(r, img.shape[:2])
+            ms = (time.perf_counter() - t0) * 1000
     res = (img, sem, ms, n_inst)
     if cache:
         _pred_cache[key] = res
@@ -294,9 +343,9 @@ def header_html():
         status = '<span class="pill warn"><i></i>Mode simulasi · bobot belum tersedia</span>'
     else:
         status = f'<span class="pill ok"><i></i>{len(MODELS)} model siap</span>'
-    return ('<header class="hdr"><div><div class="eyebrow">Proyek Akhir · Teknik Biomedik ITS</div>'
+    return ('<header class="hdr"><div><div class="eyebrow">Proyek Akhir</div>'
             '<h1>Segmentasi Instance Video Laparoskopi</h1>'
-            '<p>YOLO26n-seg · Kelompok 6 Teknik Biomedik ITS</p></div>'
+            '<p>YOLO26n-seg · Kelompok 6</p></div>'
             f'<div class="hdr-meta"><span class="pill">{N} kelas</span>'
             '<span class="pill">Kolesistektomi laparoskopik</span>' + status + '</div></header>')
 
@@ -323,8 +372,9 @@ def fmt(v, spec):
     return DASH if v is None or (isinstance(v, float) and np.isnan(v)) else format(v, spec)
 
 
-def metrics_html(ms, miou, n_inst):
-    rows = [('INFERENSI', DASH if ms is None else f'{ms:.0f} ms'), ('MIOU', fmt(miou, '.2f')), ('INSTANCE', str(n_inst))]
+def metrics_html(ms, miou, n_inst, model):
+    rows = [('FRAME → MASK', DASH if ms is None else f'{ms:.0f} ms'), ('MIOU', fmt(miou, '.2f')),
+            ('INSTANCE', str(n_inst)), ('BACKEND', active_backend(model))]
     return '<div class="metrics">' + ''.join(f'<span class="ml">{a}</span><span class="mv">{b}</span>' for a, b in rows) + '</div>'
 
 
@@ -441,7 +491,7 @@ def render_image_page(sample, model, kind, t, conf, view, classes):
     else:
         shown = set(np.unique(sem)) | (set(np.unique(gt)) if has_gt else set())
         legend = legend_html([k for k in sorted(shown) if 0 < k < N and k in cls_idx])
-    return (asli, gt_img, pred_img, legend, metrics_html(ms, frame_miou(gt, sem), n_inst), bars_html(gt, sem),
+    return (asli, gt_img, pred_img, legend, metrics_html(ms, frame_miou(gt, sem), n_inst, model), bars_html(gt, sem),
             chart_html(model, kind), gr.update(value=view, interactive=has_gt))
 
 
@@ -464,7 +514,7 @@ def render_compare_page(sample, kind, t, conf, classes):
             continue
         img, sem, ms, _ = res
         outs.append(overlay(img, sem, cls_idx))
-        titles.append(f'{name}<span class="stat">mIoU {fmt(frame_miou(gt, sem), ".2f")} · {DASH if ms is None else f"{ms:.0f}"} ms</span>')
+        titles.append(f'{name}<span class="stat">mIoU {fmt(frame_miou(gt, sem), ".2f")} · {DASH if ms is None else f"{ms:.0f}"} ms frame → mask · {active_backend(key)}</span>')
     return [title(x, 'left') for x in titles] + outs
 
 
@@ -528,25 +578,28 @@ def line_chart(vals, ymax, label, ref=None, marker=False):
             f'<polyline points="{pts}" class="ln"/>{extra}</svg>')
 
 
-def video_analysis(counts, times, fps_src):
+def video_analysis(counts, times, fps_src, model, job_s):
     n = len(counts)
     avg = float(np.mean(times)) if times else None
     summ = ('<div class="metrics vsum">'
             f'<span class="ml">FRAME</span><span class="mv">{n}</span>'
             f'<span class="ml">RATA-RATA</span><span class="mv">{DASH if avg is None else f"{avg:.0f} ms"}</span>'
-            f'<span class="ml">FPS</span><span class="mv">{DASH if avg is None else f"{1000 / avg:.1f}"}</span>'
-            f'<span></span><span class="note">FPS inferensi · pemutaran {fps_src:g} fps</span></div>')
+            f'<span class="ml">FPS FRAME → MASK</span><span class="mv">{DASH if avg is None else f"{1000 / avg:.1f}"}</span>'
+            f'<span class="ml">FPS PROSES VIDEO</span><span class="mv">{n / job_s:.1f}</span>'
+            f'<span class="ml">BACKEND</span><span class="mv">{active_backend(model)}</span>'
+            f'<span></span><span class="note">Proses video termasuk baca, overlay, dan encoding · pemutaran {fps_src:g} fps</span></div>')
     inst = ('<div class="sec">INSTANCE PER FRAME</div>' +
             line_chart(counts, max(10, int(np.ceil(max(counts) / 5) * 5)), 'Jumlah instance per frame', marker=True))
     if times:
         tm = '<div class="sec">WAKTU PER FRAME <span class="src">ms</span></div>' + line_chart(
-            times, max(60, int(np.ceil(max(times) / 20) * 20)), 'Waktu inferensi per frame', ref=40)
+            times, max(60, int(np.ceil(max(times) / 20) * 20)), 'Waktu frame ke mask', ref=40)
     else:
         tm = '<div class="sec">WAKTU PER FRAME</div><p class="note">Waktu inferensi tidak diukur pada mode simulasi.</p>'
     return summ, inst, tm
 
 
 def process_video(clip_label, upload, model, conf, classes, progress=gr.Progress()):
+    started = time.perf_counter()
     cls_idx = sorted(CLASSES.index(c) for c in classes)
     if upload:
         cap = cv2.VideoCapture(upload)
@@ -557,6 +610,7 @@ def process_video(clip_label, upload, model, conf, classes, progress=gr.Progress
             if not ok:
                 break
             frames.append(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+        cap.release()
         gts = [None] * len(frames)
         if not frames:
             gr.Warning('Video tidak bisa dibaca.')
@@ -575,7 +629,7 @@ def process_video(clip_label, upload, model, conf, classes, progress=gr.Progress
     a, b = TMP / f'asli_{tag}.mp4', TMP / f'pred_{tag}.mp4'
     write_mp4(frames, str(a), fps_src)
     write_mp4(out, str(b), fps_src)
-    summ, inst, tm = video_analysis(counts, times, fps_src)
+    summ, inst, tm = video_analysis(counts, times, fps_src, model, time.perf_counter() - started)
     legend = legend_html([k for k in sorted(seen) if 0 < k < N and k in cls_idx])
     return video_html(a, b, fps_src, len(frames)), legend, summ, inst, tm
 
@@ -812,9 +866,8 @@ button.exec:disabled { background:#f7c97a !important; cursor:progress; box-shado
 @media (max-width: 1280px) {
   .analysis { flex-wrap:wrap !important; }
   .analysis > div:first-child { flex:1 1 100% !important; }
-  .metrics { grid-template-columns:repeat(3, auto); justify-content:start; column-gap:40px; }
-  .metrics.vsum { grid-template-columns:repeat(3, auto); }
-  .metrics .ml { grid-row:1; } .metrics .mv { grid-row:2; margin-bottom:0; } .metrics.vsum > :nth-last-child(-n+2) { display:none; }
+  .metrics { grid-template-columns:auto minmax(0, 1fr); align-items:center; gap:8px 20px; }
+  .metrics .mv { margin-bottom:0; }
 }
 @media (max-width: 1080px) {
   .pagerow { flex-wrap:wrap !important; }
