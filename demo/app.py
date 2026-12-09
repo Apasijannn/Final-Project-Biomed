@@ -294,9 +294,9 @@ def header_html():
         status = '<span class="pill warn"><i></i>Mode simulasi · bobot belum tersedia</span>'
     else:
         status = f'<span class="pill ok"><i></i>{len(MODELS)} model siap</span>'
-    return ('<header class="hdr"><div><div class="eyebrow">Proyek Akhir · Teknik Biomedik ITS</div>'
+    return ('<header class="hdr"><div><div class="eyebrow">Proyek Akhir</div>'
             '<h1>Segmentasi Instance Video Laparoskopi</h1>'
-            '<p>YOLO26n-seg · Kelompok 6 Teknik Biomedik ITS</p></div>'
+            '<p>YOLO26n-seg · Kelompok 6</p></div>'
             f'<div class="hdr-meta"><span class="pill">{N} kelas</span>'
             '<span class="pill">Kolesistektomi laparoskopik</span>' + status + '</div></header>')
 
