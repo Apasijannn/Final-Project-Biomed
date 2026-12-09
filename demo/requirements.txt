@@ -1,0 +1,6 @@
+gradio>=6.0
+ultralytics==8.4.215
+opencv-python
+numpy
+pandas
+imageio-ffmpeg
