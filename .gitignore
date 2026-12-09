@@ -5,6 +5,8 @@ cholecinstanceseg/
 runs/
 *.pt
 *.onnx
+*.engine
+demo/.cache/
 
 # Python / Jupyter
 __pycache__/
